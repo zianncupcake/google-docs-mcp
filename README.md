@@ -126,7 +126,8 @@ Two guarantees, and neither can be bypassed by accident:
   `delete_range`, `replace_range` and `replace_body`. The server re-fetches the document
   itself before every write, refuses if the live revision differs from the one you passed,
   and computes the protected ranges from that same fetch — so the check can never run
-  against a stale copy.
+  against a stale copy. Each edit's result ends with the document's new `revisionId`, so
+  the next edit can follow without another `read_doc`.
 - **Protected ranges are off limits.** `insert_text` refuses an index strictly inside one
   (inserting at either edge is fine); `delete_range` and `replace_range` refuse a range
   that overlaps one; `replace_all_text` refuses the whole call if any occurrence of `find`

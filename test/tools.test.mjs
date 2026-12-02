@@ -65,3 +65,17 @@ test('read_doc reports per-paragraph style, omitting default paragraphs', async 
   assert.match(text, /\[1\] indent:18 list:numbered L0 id:kix\.src/)
   assert.doesNotMatch(text, /\[8\] /) // the plain NORMAL_TEXT paragraph has nothing to report
 })
+
+test('an edit returns the new revisionId, and the next edit can pass it without a read_doc', async () => {
+  let current = doc
+  const google = {
+    getDoc: async () => current,
+    batchUpdate: async () => { current = { ...current, revisionId: `${current.revisionId}+` }; return {} },
+  }
+  const call = createCallTool({ google, baseline: { load: async () => null, save: async () => {} } })
+  const first = await call('insert_text', { documentId: 'd', index: 1, text: 'x', revisionId: 'rev1' })
+  const revisionId = /revisionId: (\S+)$/.exec(first.content[0].text)?.[1]
+  assert.equal(revisionId, 'rev1+')
+  const second = await call('insert_text', { documentId: 'd', index: 1, text: 'y', revisionId })
+  assert.ok(!second.isError, second.content[0].text)
+})
