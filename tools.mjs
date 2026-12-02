@@ -127,7 +127,7 @@ function copiedParagraphStyle(style = {}) {
   return { paragraphStyle, fields: fields.join(',') }
 }
 
-const REV = 'From read_doc. Required: the edit is refused if the document changed since.'
+const REV = 'From read_doc, or from the result of the last edit. Required: the edit is refused if the document changed since.'
 const ALLOW = 'Skip the protected-text check. Only pass true when the user has explicitly asked to overwrite their own marked text. The revisionId check still applies.'
 
 const DOC = { type: 'string', description: 'Doc id or full Docs URL' }
@@ -552,19 +552,22 @@ export function createCallTool({ google, baseline }) {
     return { id, tabId, doc, mode, ranges: allowProtected ? [] : protectedRanges(doc, mode) }
   }
 
-  // Every mutating handler returns through here, so none can forget to move the baseline
-  // forward — a write this server made itself must not look like the user's edit next time.
-  async function recordBaseline(id, result, tabId) {
-    if (!baselineEnabled()) return result
+  // Every mutating handler returns through here. The re-read hands the caller the revisionId
+  // its next edit needs, so back-to-back edits need no read_doc in between, and moves the
+  // baseline forward — a write this server made itself must not look like the user's edit.
+  async function afterWrite(id, result, tabId) {
+    let doc
     try {
-      const doc = await loadDoc(id, tabId)
-      await baseline.save(baselineKey(id, doc), { revisionId: doc.revisionId, text: docText(doc) })
-      return result
+      doc = await loadDoc(id, tabId)
+      if (baselineEnabled()) await baseline.save(baselineKey(id, doc), { revisionId: doc.revisionId, text: docText(doc) })
     } catch (e) {
       // The edit already landed. Failing the call now would invite a retry that applies it
-      // twice, so the snapshot failure is reported alongside the success instead.
-      return `${result}\n\nWarning: the baseline snapshot was not updated (${e.message}). The next edit may be refused for drift; call sync_baseline to recover.`
+      // twice, so the failure is reported alongside the success instead.
+      return doc
+        ? `${result}\nrevisionId: ${doc.revisionId}\n\nWarning: the baseline snapshot was not updated (${e.message}). The next edit may be refused for drift; call sync_baseline to recover.`
+        : `${result}\n\nWarning: the document could not be re-read (${e.message}). Call read_doc for the revisionId of the next edit.`
     }
+    return `${result}\nrevisionId: ${doc.revisionId}`
   }
 
   async function baselineStatus(id, doc) {
@@ -630,7 +633,7 @@ export function createCallTool({ google, baseline }) {
         { replaceAllText: { containsText: { text: find, matchCase }, replaceText: replace, ...(tabId && { tabsCriteria: { tabIds: [tabId] } }) } },
       ], revisionId)
       const n = d.replies?.[0]?.replaceAllText?.occurrencesChanged ?? 0
-      return recordBaseline(id, `Replaced ${n} occurrence(s) of ${JSON.stringify(find)}.` +
+      return afterWrite(id, `Replaced ${n} occurrence(s) of ${JSON.stringify(find)}.` +
         (n === 0 ? ' Nothing matched — check exact casing and whitespace.' : ''), tabId)
     },
 
@@ -641,7 +644,7 @@ export function createCallTool({ google, baseline }) {
       if (hit) throw refuse('insert_text', `the index ${index} falls inside`, doc, hit, mode,
         ` Inserting at ${hit[0]} or ${hit[1]} instead would leave it intact.`)
       await batch(id, [{ insertText: { location: at(index, tabId), text } }], revisionId)
-      return recordBaseline(id, `Inserted ${text.length} chars at index ${index}.`, tabId)
+      return afterWrite(id, `Inserted ${text.length} chars at index ${index}.`, tabId)
     },
 
     async append_text(args) {
@@ -668,7 +671,7 @@ export function createCallTool({ google, baseline }) {
       }
       // The revisionId from the fetch above makes the append atomic with the end index it read.
       await batch(id, requests, doc.revisionId)
-      return recordBaseline(id, `Appended ${text.length} chars at index ${end}.`, tabId)
+      return afterWrite(id, `Appended ${text.length} chars at index ${end}.`, tabId)
     },
 
     async delete_range(args) {
@@ -676,7 +679,7 @@ export function createCallTool({ google, baseline }) {
       const checked = await preflight('delete_range', args)
       guardRange('delete_range', checked, startIndex, endIndex)
       await batch(checked.id, [{ deleteContentRange: { range: span({ startIndex, endIndex }, checked.tabId) } }], revisionId)
-      return recordBaseline(checked.id, `Deleted range ${startIndex}-${endIndex}.`, checked.tabId)
+      return afterWrite(checked.id, `Deleted range ${startIndex}-${endIndex}.`, checked.tabId)
     },
 
     async replace_range(args) {
@@ -699,7 +702,7 @@ export function createCallTool({ google, baseline }) {
           textStyle: carried, fields: '*',
         } }] : []),
       ], revisionId)
-      return recordBaseline(checked.id, `Replaced ${startIndex}-${endIndex} with ${text.length} chars.`, checked.tabId)
+      return afterWrite(checked.id, `Replaced ${startIndex}-${endIndex} with ${text.length} chars.`, checked.tabId)
     },
 
     async format_text(args) {
@@ -709,7 +712,7 @@ export function createCallTool({ google, baseline }) {
       const found = resolveRanges(doc, args)
       for (const range of found) guardRange('format_text', checked, range.startIndex, range.endIndex)
       await batch(id, found.map(range => ({ updateTextStyle: { range: span(range, tabId), textStyle, fields } })), args.revisionId)
-      return recordBaseline(id, `Set ${fields} on ${found.length} range(s): ${describeRanges(found)}.`, tabId)
+      return afterWrite(id, `Set ${fields} on ${found.length} range(s): ${describeRanges(found)}.`, tabId)
     },
 
     async format_paragraph(args) {
@@ -732,7 +735,7 @@ export function createCallTool({ google, baseline }) {
         ...(BULLET_PRESETS[bullets] ? [{ createParagraphBullets: { range, bulletPreset: BULLET_PRESETS[bullets] } }] : []),
       ])
       await batch(id, requests, args.revisionId)
-      return recordBaseline(id, `Set ${[fields, bullets && `bullets=${bullets}`].filter(Boolean).join(',')} on the paragraph(s) at ${describeRanges(found)}.`, tabId)
+      return afterWrite(id, `Set ${[fields, bullets && `bullets=${bullets}`].filter(Boolean).join(',')} on the paragraph(s) at ${describeRanges(found)}.`, tabId)
     },
 
     async copy_paragraph_format(args) {
@@ -759,7 +762,7 @@ export function createCallTool({ google, baseline }) {
         if (fields) requests.push({ updateParagraphStyle: { range: located, paragraphStyle, fields } })
       }
       await batch(id, requests, args.revisionId)
-      return recordBaseline(id, `Copied the paragraph format from ${sourceRange.startIndex}-${sourceRange.endIndex} onto ${describeRanges(targets)}.`, tabId)
+      return afterWrite(id, `Copied the paragraph format from ${sourceRange.startIndex}-${sourceRange.endIndex} onto ${describeRanges(targets)}.`, tabId)
     },
 
     async set_page_setup(args) {
@@ -783,7 +786,7 @@ export function createCallTool({ google, baseline }) {
         fields.push('pageSize')
       }
       await batch(id, [{ updateDocumentStyle: { documentStyle, fields: fields.join(','), ...(tabId && { tabId }) } }], args.revisionId)
-      return recordBaseline(id, `Set ${fields.join(',')}.`, tabId)
+      return afterWrite(id, `Set ${fields.join(',')}.`, tabId)
     },
 
     async insert_table(args) {
@@ -807,7 +810,7 @@ export function createCallTool({ google, baseline }) {
         }
         if (inserts.length) await batch(id, inserts, doc.revisionId)
       }
-      return recordBaseline(id, `Inserted table ${tables.indexOf(created) + 1} (${rows} rows x ${columns} columns) at index ${created.startIndex}.`, tabId)
+      return afterWrite(id, `Inserted table ${tables.indexOf(created) + 1} (${rows} rows x ${columns} columns) at index ${created.startIndex}.`, tabId)
     },
 
     async edit_table(args) {
@@ -848,7 +851,7 @@ export function createCallTool({ google, baseline }) {
         }[action]
       }
       await batch(id, [request], args.revisionId)
-      return recordBaseline(id, `Did ${action} on table ${args.table}.`, tabId)
+      return afterWrite(id, `Did ${action} on table ${args.table}.`, tabId)
     },
 
     async set_table_cell_text(args) {
@@ -863,7 +866,7 @@ export function createCallTool({ google, baseline }) {
         ...(endIndex > startIndex ? [{ deleteContentRange: { range: span({ startIndex, endIndex }, tabId) } }] : []),
         ...(args.text ? [{ insertText: { location: at(startIndex, tabId), text: args.text } }] : []),
       ], args.revisionId)
-      return recordBaseline(id, `Set table ${args.table} r${args.row}c${args.column} to ${JSON.stringify(args.text)}.`, tabId)
+      return afterWrite(id, `Set table ${args.table} r${args.row}c${args.column} to ${JSON.stringify(args.text)}.`, tabId)
     },
 
     async style_table_cells(args) {
@@ -892,7 +895,7 @@ export function createCallTool({ google, baseline }) {
         ? { tableStartLocation }
         : { tableRange: { tableCellLocation: { tableStartLocation, rowIndex: row - 1, columnIndex: column - 1 }, rowSpan, columnSpan } }
       await batch(id, [{ updateTableCellStyle: { ...target, tableCellStyle, fields: fields.join(',') } }], args.revisionId)
-      return recordBaseline(id, `Set ${fields.join(',')} on table ${args.table}${row == null ? '' : ` from r${row}c${column}, ${rowSpan}x${columnSpan} cells`}.`, tabId)
+      return afterWrite(id, `Set ${fields.join(',')} on table ${args.table}${row == null ? '' : ` from r${row}c${column}, ${rowSpan}x${columnSpan} cells`}.`, tabId)
     },
 
     async insert_image(args) {
@@ -902,13 +905,13 @@ export function createCallTool({ google, baseline }) {
       guardInsert('insert_image', checked, index)
       const d = await batch(checked.id, [{ insertInlineImage: { uri, ...place(index, checked.tabId),
         ...(width != null && { objectSize: { width: pt(width), height: pt(height) } }) } }], args.revisionId)
-      return recordBaseline(checked.id, `Inserted image ${d.replies?.[0]?.insertInlineImage?.objectId}.`, checked.tabId)
+      return afterWrite(checked.id, `Inserted image ${d.replies?.[0]?.insertInlineImage?.objectId}.`, checked.tabId)
     },
 
     async replace_image(args) {
       const { id, tabId } = await preflight('replace_image', args)
       await batch(id, [{ replaceImage: { imageObjectId: args.imageId, uri: args.uri, imageReplaceMethod: 'CENTER_CROP', ...(tabId && { tabId }) } }], args.revisionId)
-      return recordBaseline(id, `Replaced image ${args.imageId}.`, tabId)
+      return afterWrite(id, `Replaced image ${args.imageId}.`, tabId)
     },
 
     async insert_break(args) {
@@ -919,7 +922,7 @@ export function createCallTool({ google, baseline }) {
       const where = place(index, checked.tabId)
       const request = type === 'page' ? { insertPageBreak: where } : { insertSectionBreak: { sectionType: BREAKS[type], ...where } }
       await batch(checked.id, [request], args.revisionId)
-      return recordBaseline(checked.id, `Inserted ${type} break ${index == null ? 'at the end' : `at index ${index}`}.`, checked.tabId)
+      return afterWrite(checked.id, `Inserted ${type} break ${index == null ? 'at the end' : `at index ${index}`}.`, checked.tabId)
     },
 
     async set_section_columns(args) {
@@ -929,7 +932,7 @@ export function createCallTool({ google, baseline }) {
       const found = resolveRanges(doc, args)
       const sectionStyle = { columnProperties: Array.from({ length: columns }, () => ({ paddingEnd: pt(gap) })), columnSeparatorStyle: 'NONE' }
       await batch(id, found.map(range => ({ updateSectionStyle: { range: span(range, tabId), sectionStyle, fields: 'columnProperties,columnSeparatorStyle' } })), args.revisionId)
-      return recordBaseline(id, `Set ${columns} column(s) on the section(s) at ${describeRanges(found)}.`, tabId)
+      return afterWrite(id, `Set ${columns} column(s) on the section(s) at ${describeRanges(found)}.`, tabId)
     },
 
     async set_header_footer(args) {
@@ -942,20 +945,20 @@ export function createCallTool({ google, baseline }) {
       if (remove) {
         if (!segmentId) return `There is no ${kind} to remove.`
         await batch(id, [{ [`delete${Kind}`]: { [idKey]: segmentId, ...(tabId && { tabId }) } }], args.revisionId)
-        return recordBaseline(id, `Removed the ${kind}.`, tabId)
+        return afterWrite(id, `Removed the ${kind}.`, tabId)
       }
       if (!segmentId) {
         const d = await batch(id, [{ [`create${Kind}`]: { type: 'DEFAULT', ...(tabId && { sectionBreakLocation: at(0, tabId) }) } }], args.revisionId)
         segmentId = d.replies[0][`create${Kind}`][idKey]
         if (text) await batch(id, [{ insertText: { location: at(0, tabId, segmentId), text } }])
-        return recordBaseline(id, `Created the ${kind}.`, tabId)
+        return afterWrite(id, `Created the ${kind}.`, tabId)
       }
       const endIndex = doc[`${kind}s`][segmentId].content.at(-1).endIndex - 1
       await batch(id, [
         ...(endIndex > 0 ? [{ deleteContentRange: { range: span({ startIndex: 0, endIndex }, tabId, segmentId) } }] : []),
         ...(text ? [{ insertText: { location: at(0, tabId, segmentId), text } }] : []),
       ], args.revisionId)
-      return recordBaseline(id, `Updated the ${kind}.`, tabId)
+      return afterWrite(id, `Updated the ${kind}.`, tabId)
     },
 
     async insert_footnote(args) {
@@ -973,14 +976,14 @@ export function createCallTool({ google, baseline }) {
       const footnoteId = d.replies[0].createFootnote.footnoteId
       // A new footnote opens with one space; the text goes after it.
       await batch(id, [{ insertText: { location: at(1, tabId, footnoteId), text: args.text } }])
-      return recordBaseline(id, `Added footnote ${footnoteId}.`, tabId)
+      return afterWrite(id, `Added footnote ${footnoteId}.`, tabId)
     },
 
     async create_named_range(args) {
       const { id, tabId, doc } = await preflight('create_named_range', args)
       const found = resolveRanges(doc, args)
       await batch(id, found.map(range => ({ createNamedRange: { name: args.name, range: span(range, tabId) } })), args.revisionId)
-      return recordBaseline(id, `Named ${JSON.stringify(args.name)}: ${describeRanges(found)}.`, tabId)
+      return afterWrite(id, `Named ${JSON.stringify(args.name)}: ${describeRanges(found)}.`, tabId)
     },
 
     async replace_named_range(args) {
@@ -992,14 +995,14 @@ export function createCallTool({ google, baseline }) {
         guardRange('replace_named_range', checked, range.startIndex ?? 0, range.endIndex)
       }
       await batch(id, [{ replaceNamedRangeContent: { namedRangeName: args.name, text: args.text, ...(tabId && { tabsCriteria: { tabIds: [tabId] } }) } }], args.revisionId)
-      return recordBaseline(id, `Replaced the content of ${JSON.stringify(args.name)}.`, tabId)
+      return afterWrite(id, `Replaced the content of ${JSON.stringify(args.name)}.`, tabId)
     },
 
     async delete_named_range(args) {
       const { id, tabId, doc } = await preflight('delete_named_range', args)
       if (!doc.namedRanges?.[args.name]) throw new Error(`No named range ${JSON.stringify(args.name)}.`)
       await batch(id, [{ deleteNamedRange: { name: args.name, ...(tabId && { tabsCriteria: { tabIds: [tabId] } }) } }], args.revisionId)
-      return recordBaseline(id, `Deleted named range ${JSON.stringify(args.name)}.`, tabId)
+      return afterWrite(id, `Deleted named range ${JSON.stringify(args.name)}.`, tabId)
     },
 
     async replace_body(args) {
@@ -1012,7 +1015,7 @@ export function createCallTool({ google, baseline }) {
           `${ranges.length > 1 ? ` There are ${ranges.length} protected ranges in all.` : ''} replace_body rewrites the entire body, so all of it would be discarded; use replace_range on the sections you actually mean to change.`)
       }
       await google.replaceDocHtml(id, args.html)
-      return recordBaseline(id, `Replaced body of ${id}. URL unchanged: https://docs.google.com/document/d/${id}/edit`)
+      return afterWrite(id, `Replaced body of ${id}. URL unchanged: https://docs.google.com/document/d/${id}/edit`)
     },
 
     async find_files({ query, limit = 20, mimeType = 'application/vnd.google-apps.document' }) {
@@ -1037,7 +1040,7 @@ export function createCallTool({ google, baseline }) {
 
     async create_doc({ title, html, folderId }) {
       const { id, name } = await google.createDoc({ title, html, folderId })
-      return recordBaseline(id, `Created "${name}"\nid: ${id}\nhttps://docs.google.com/document/d/${id}/edit`)
+      return afterWrite(id, `Created "${name}"\nid: ${id}\nhttps://docs.google.com/document/d/${id}/edit`)
     },
 
     async sync_baseline(args) {
